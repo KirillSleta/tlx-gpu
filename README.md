@@ -67,7 +67,7 @@ scripts/tlx-gpu examples/Slots.tla examples/SlotsBug.cfg
 ## Limits
 
 - **Only specs that tlx compiles entirely to native code.** A spec whose generated C still calls the host (an operation tlx does not lower) is refused (`c2cu.py`: "calls the host"). Likewise a SYMMETRY whose reduction tlx cannot export as a table (`meta.txt`: `fp unsupported`, for example a group of more than 256 permutations) is refused rather than run unreduced.
-- **Safety only.** Invariant checking, including counterexamples. No liveness, no deadlock checking, no `CONSTRAINT`, `ACTION_CONSTRAINT` or `VIEW`.
+- **Invariants only.** Invariant checking, including counterexamples. A configuration that asks for anything else — `PROPERTIES` with liveness or action properties, deadlock checking (`CHECK_DEADLOCK` not `FALSE`), `CONSTRAINT`, `ACTION_CONSTRAINT`, `VIEW` or `POSTCONDITION` — is refused (tlx writes what the configuration checks to `meta.txt`); run tlx for it.
 - **One GPU, and the fingerprint set must fit in its memory.** Levels can be kept in host memory (`--host-levels 1`), the fingerprint set cannot.
 - **Distinct count at a violation.** When a violation is found, the explorer finishes the current chunk and stops; tlx stops at a different point of the same level, so the distinct count can differ (the verdict, the depth and the counterexample's validity do not).
 - Fingerprints are tlx's (64-bit, not TLC's FP64): counts match tlx exactly; the probability of a fingerprint collision is the same as tlx's.

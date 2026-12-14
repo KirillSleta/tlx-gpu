@@ -69,6 +69,15 @@ if [ -z "$model" ]; then
   echo "tlx did not produce native code for this spec (see $out/tlx.out)" >&2
   exit 3
 fi
+# The explorer checks invariants only. A configuration that asks for more
+# (PROPERTIES with liveness or action properties, deadlock, CONSTRAINT, VIEW,
+# POSTCONDITION) is refused: reporting "no error" would claim checks it did
+# not make. An old tlx without the `checks` line is refused too.
+checks=$(awk '$1 == "checks" {print $2}' "$out/meta.txt" 2>/dev/null)
+if [ "$checks" != invariants ]; then
+  echo "unsupported: the configuration asks for ${checks:-unknown checks (tlx without the gpu export of checks)}; the GPU explorer checks invariants only, run tlx for it" >&2
+  exit 3
+fi
 # A SYMMETRY the explorer cannot apply (tlx canonicalizes it with a plan the
 # exported table has no bytecode for) would make it count unreduced states:
 # refuse instead of reporting different numbers.

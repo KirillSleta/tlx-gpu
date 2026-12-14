@@ -74,6 +74,10 @@ for name in "$@"; do
   if grep -q '^fp unsupported' "$out/meta.txt" 2>/dev/null; then
     model=
   fi
+  # Invariants only: a configuration with any other check is skipped.
+  if [ "$(awk '$1 == "checks" {print $2}' "$out/meta.txt" 2>/dev/null)" != invariants ]; then
+    model=
+  fi
   if [ -n "$model" ] && python3 "$here/c2cu.py" "$model" "$(dirname "$model")/tlx_abi.h" "$out" >"$out/c2cu.log" 2>&1; then
     [ -f "$out/orbit.bin" ] && python3 "$here/gen_orbit.py" "$out/orbit.bin" "$out/orbit_gen.cuh" >"$out/gen_orbit.log" 2>&1
   else
