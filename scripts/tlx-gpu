@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Check one TLA+ spec on the GPU: tlx compiles it, the GPU explorer runs it,
+# and the result is compared with tlx's own.
+#
+# usage: tlx-gpu [options] Spec.tla [Spec.cfg]
+#   -o DIR        work directory (default: ./tlx-gpu-out/<spec>-<cfg>)
+#   --no-tlx-run  do not compare with a full tlx run (tlx still compiles the
+#                 spec; it stops after the first progress line)
+#   --            the rest is passed to the explorer (see README: --gpu,
+#                 --fp-capacity, --level-capacity, --host-levels, ...)
+# Environment: TLX (tlx binary of the fork's gpu branch, required),
+#   NVCC, ARCH, CUCO, CPHT (see scripts/build_split.sh).
+#
+# On an invariant violation the explorer writes the counterexample to
+# DIR/gpu.trace, and `tlx check Spec.tla -config Spec.cfg -compile -gpu-trace
+# DIR/gpu.trace DIR` re-executes it and prints it as tlx prints a violation;
+# this script runs that too.
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+TLX=${TLX:?set TLX to a tlx binary built from the gpu branch of the fork (see README)}
+out= full=1
+while [ $# -gt 0 ]; do
+  case $1 in
+    -o) out=$2; shift 2 ;;
+    --no-tlx-run) full=0; shift ;;
+    --) shift; break ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    -*) echo "unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+spec=${1:?usage: tlx-gpu [options] Spec.tla [Spec.cfg] [-- explorer options]}
+shift
+cfg=${spec%.tla}.cfg
+if [ $# -gt 0 ] && [ "$1" != -- ]; then cfg=$1; shift; fi
+[ "${1:-}" = -- ] && shift
+dir=$(cd "$(dirname "$spec")" && pwd)
+# tlx runs in the spec's directory: the configuration by absolute path.
+cfg=$(cd "$(dirname "$cfg")" && pwd)/$(basename "$cfg")
+[ -f "$cfg" ] || { echo "no configuration $cfg" >&2; exit 2; }
+name=$(basename "$spec" .tla)-$(basename "$cfg" .cfg)
+out=${out:-$PWD/tlx-gpu-out/$name}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+cache=$(mktemp -d)
+trap 'rm -rf "$cache"' EXIT
+
+echo "== tlx compile$([ $full = 1 ] && echo ' and check')" >&2
+tlxargs=(check "$(basename "$spec")" -config "$cfg" -tlc -compile)
+if [ $full = 1 ]; then
+  (cd "$dir" && TLX_GPU_EXPORT="$out" TLX_GPU_ENABLED_FNS=1 TLX_CACHE="$cache" TLX_NATIVE_SYNC=1 \
+    "$TLX" "${tlxargs[@]}" >"$out/tlx.out" 2>&1)
+else
+  (cd "$dir" && TLX_GPU_EXPORT="$out" TLX_GPU_ENABLED_FNS=1 TLX_CACHE="$cache" TLX_NATIVE_SYNC=1 \
+    "$TLX" "${tlxargs[@]}" -progress >"$out/tlx.out" 2>&1 &
+   pid=$!
+   until grep -q 'Progress\|states generated\|Error' "$out/tlx.out" 2>/dev/null || ! kill -0 $pid 2>/dev/null; do sleep 1; done
+   kill $pid 2>/dev/null; wait $pid 2>/dev/null)
+fi
+# The cache holds one model library per layout tlx tried (a layout miss
+# widens it) and the SYMMETRY canonicalizer library: the model is the one
+# that defines tlx_info with the final width (meta.txt).
+words=$(awk '$1 == "words" {print $2}' "$out/meta.txt" 2>/dev/null)
+model=
+for m in $(grep -l 'tlx_info' "$cache"/*/model.c 2>/dev/null); do
+  grep -qE "tlx_spec_info info = \{TLX_ABI_VERSION, ${words:-x}," "$m" && model=$m
+done
+if [ -z "$model" ]; then
+  echo "tlx did not produce native code for this spec (see $out/tlx.out)" >&2
+  exit 3
+fi
+# A SYMMETRY the explorer cannot apply (tlx canonicalizes it with a plan the
+# exported table has no bytecode for) would make it count unreduced states:
+# refuse instead of reporting different numbers.
+if grep -q '^fp unsupported' "$out/meta.txt"; then
+  echo "unsupported: tlx's SYMMETRY reduction for this spec is not exportable ($(grep '^fp' "$out/meta.txt" | cut -c1-80))" >&2
+  exit 3
+fi
+python3 "$here/c2cu.py" "$model" "$(dirname "$model")/tlx_abi.h" "$out" >"$out/c2cu.log" 2>&1 \
+  || { cat "$out/c2cu.log" >&2; exit 3; }
+[ -f "$out/orbit.bin" ] && python3 "$here/gen_orbit.py" "$out/orbit.bin" "$out/orbit_gen.cuh" >"$out/gen_orbit.log"
+
+echo "== build" >&2
+"$here/build_split.sh" "$out" >"$out/build.log" 2>&1 || { tail -20 "$out/build.log" >&2; exit 4; }
+tail -1 "$out/split-build.log" >&2
+
+echo "== GPU" >&2
+orbit=-
+[ -f "$out/orbit.bin" ] && orbit=$out/orbit.bin
+rm -f "$out/gpu.trace"
+"$out/explore-split" "$orbit" --trace "$out/gpu.trace" "$@" 2>"$out/gpu.err" | tee "$out/gpu.out"
+rc=${PIPESTATUS[0]}
+
+if [ -f "$out/gpu.trace" ]; then
+  echo "== tlx replays the GPU counterexample" >&2
+  (cd "$dir" && "$TLX" check "$(basename "$spec")" -config "$cfg" -compile -gpu-trace "$out/gpu.trace" "$out") \
+    | tee "$out/gpu-trace.out"
+fi
+if [ $full = 1 ]; then
+  echo "== tlx: $(grep -oE '[0-9]+ states generated, [0-9]+ distinct states found|search is [0-9]+' "$out/tlx.out" | tr '\n' ' ')" >&2
+fi
+exit "$rc"

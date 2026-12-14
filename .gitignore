@@ -1,0 +1,5 @@
+third_party/
+tlx-gpu-out/
+out/
+*.o
+*_TTrace_*
