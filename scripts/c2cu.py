@@ -56,16 +56,35 @@ prelude = '''
 #define memcpy tlx_memcpy
 #define memmove tlx_memmove
 #define memset tlx_memset
+// The generated code passes word arrays (uint64_t) and a size that is a
+// constant multiple of 8 at each call site. These forms avoid comparing the
+// two addresses to pick a copy direction and reading byte by byte, either of
+// which can keep such arrays in local memory. Unaligned pointers and other
+// sizes take the byte loops.
+// Word-sized: 0 when equal, else the sign of the first differing word, which
+// is all the callers test (== 0).
 __device__ static inline int tlx_memcmp(const void *a, const void *b, size_t n) {
+  if ((((uintptr_t)a | (uintptr_t)b | n) & 7) == 0) {
+    const uint64_t *x = (const uint64_t *)a, *y = (const uint64_t *)b;
+    for (size_t i = 0; i < n / 8; i++) if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    return 0;
+  }
   const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
   for (size_t i = 0; i < n; i++) if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
   return 0;
 }
+#ifndef TLX_MEMMOVE_WORDS
+#define TLX_MEMMOVE_WORDS 64
+#endif
+// Overlap-safe without comparing addresses: all words are read before any is
+// written (a size above TLX_MEMMOVE_WORDS words goes through the same
+// buffer in pieces, in the direction that is safe for either overlap).
 __device__ static inline void *tlx_memmove(void *d, const void *s, size_t n) {
-  if ((((uintptr_t)d | (uintptr_t)s | n) & 7) == 0) {
-    uint64_t *D = (uint64_t *)d; const uint64_t *S = (const uint64_t *)s; size_t k = n / 8;
-    if (D < S) for (size_t i = 0; i < k; i++) D[i] = S[i];
-    else for (size_t i = k; i > 0; i--) D[i - 1] = S[i - 1];
+  if ((((uintptr_t)d | (uintptr_t)s | n) & 7) == 0 && n / 8 <= TLX_MEMMOVE_WORDS) {
+    uint64_t t[TLX_MEMMOVE_WORDS];
+    const uint64_t *S = (const uint64_t *)s; uint64_t *D = (uint64_t *)d; size_t k = n / 8;
+    for (size_t i = 0; i < k; i++) t[i] = S[i];
+    for (size_t i = 0; i < k; i++) D[i] = t[i];
     return d;
   }
   unsigned char *D = (unsigned char *)d; const unsigned char *S = (const unsigned char *)s;
