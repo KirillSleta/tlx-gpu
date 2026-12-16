@@ -112,8 +112,11 @@ Configuration `Nodes3L` today: 50 actions, 19-word states, SYMMETRY of 35 permut
 | tlx-gpu `c0c0511` (canonicalizer one statement per bit) | 102.1 / 102.4 s | 51.7 / 52.0 s | 17.6 s | 18.2 s |
 | tlx-gpu `9b3da1f` (one mask and shift per bit distance) | 79.3 / 79.0 s | 28.2 / 28.1 s | 18.4 s | 18.0 s |
 | tlx-gpu `4c3ed2a` (block barrier after each permutation) | 58.2 / 58.2 s | 7.2 / 7.2 s | 18.3 s | 18.0 s |
+| tlx-gpu `54274a4` (new states copied to the host level once per chunk) | 47.0 / 47.0 s | 7.1 s | 18.1 s | 7.0 s |
 
-Each row with two times is a pair of runs from an interleaved A/B (A B B A). With `--trace` (as `check_all.sh` runs it) the last row takes 61.2 s. On GPU1 of the same host (GA104, PCIe x16, other processes holding 1.7–4.5 GB) `c0c0511` took 71.1 s, of which `new` 4.1 s against 18 s on GPU0. The `new` phase writes every new state to the next level in host memory over the bus, so most of that difference is likely the x4 link (not measured on its own; the two cards are also different chips).
+Each row with two times is a pair of runs from an interleaved A/B (A B B A); the last row against `babe9c2`, which took 58.3 s with `new` 18.1 s in the same A/B. With `--trace` (as `check_all.sh` runs it) the last row takes 49.2 s. On GPU1 of the same host (GA104, PCIe x16, other processes holding 1.7–4.5 GB) `c0c0511` took 71.1 s, of which `new` 4.1 s against 18 s on GPU0: before `54274a4` the `new` phase wrote every new state, word by word, to the next level in host memory over the bus, and the x4 link was most of its time.
+
+On the RTX 5090 host of [Public specs](#public-specs) (PCIe x16, levels on the card, no `--host-levels`), `babe9c2` checks the same configuration in 2.7 s (3 runs; expand 1.7 s, canonicalization 0.7 s, new 0.1 s); tlx on its 16 threads takes 175.9 s.
 
 What the steps changed, by Nsight Compute on the fingerprint kernel at one level (11.2 million candidates):
 
