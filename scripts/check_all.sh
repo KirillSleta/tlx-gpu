@@ -11,7 +11,9 @@
 # LEVEL_CAP and CAND_CAP (explorer table, level and candidate buffer sizes),
 # HOST_LEVELS=1 to keep levels in host memory (cards with little free
 # memory), DEDUP (explorer mode, default cuco: phases), ARCH (passed to
-# build_split.sh).
+# build_split.sh), ORBIT=interp to canonicalize SYMMETRY with the table
+# interpreter of src/orbit_dev.cuh instead of the code gen_orbit.py
+# generates (the fallback path; its counts must match tlx too).
 # The explorer writes the counterexample of a violation to out/<name>/gpu.trace,
 # and tlx replays it with -gpu-trace on the exported layout (gpu-trace.out):
 # the `trace` column is ok when tlx accepts every step and the invariant.
@@ -34,6 +36,8 @@ dedup=${DEDUP:-cuco}
 expand_probe=${EXPAND_PROBE:-1}
 stage_states=${STAGE_STATES:-1048576}
 host_levels=${HOST_LEVELS:-0}
+orbit_mode=${ORBIT:-gen}
+case $orbit_mode in gen | interp) ;; *) echo "ORBIT must be gen or interp" >&2; exit 2 ;; esac
 res=$work/results.tsv
 
 verdict() {
@@ -79,7 +83,8 @@ for name in "$@"; do
     model=
   fi
   if [ -n "$model" ] && python3 "$here/c2cu.py" "$model" "$(dirname "$model")/tlx_abi.h" "$out" >"$out/c2cu.log" 2>&1; then
-    [ -f "$out/orbit.bin" ] && python3 "$here/gen_orbit.py" "$out/orbit.bin" "$out/orbit_gen.cuh" >"$out/gen_orbit.log" 2>&1
+    [ -f "$out/orbit.bin" ] && [ "$orbit_mode" = gen ] &&
+      python3 "$here/gen_orbit.py" "$out/orbit.bin" "$out/orbit_gen.cuh" >"$out/gen_orbit.log" 2>&1
   else
     touch "$out/no-gpu-code"
   fi

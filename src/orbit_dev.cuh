@@ -56,10 +56,13 @@ __device__ static inline uint64_t orb_bits(uint64_t w, uint64_t shift, uint64_t 
   return (w >> shift) & ((1ULL << bits) - 1);
 }
 
-// Apply plan bytecode at `pc` to src -> dst (both relative to the value).
-// Returns the pc after the plan.
-__device__ static uint32_t orb_apply(const uint64_t *code, uint32_t pc, const uint64_t *src, uint64_t *dst, bool ex) {
-  uint64_t kind = code[pc++];
+#ifndef ORBIT_MAX_PLAN_DEPTH
+#define ORBIT_MAX_PLAN_DEPTH 16
+#endif
+
+// One leaf plan (Copy, Atom, Flat, Bitset) at `pc`; returns the pc after it.
+__device__ static inline uint32_t orb_leaf(const uint64_t *code, uint32_t pc, uint64_t kind, const uint64_t *src,
+                                           uint64_t *dst, bool ex) {
   switch (kind) {
   case 0: {  // Copy n
     uint64_t n = code[pc++];
@@ -124,25 +127,67 @@ __device__ static uint32_t orb_apply(const uint64_t *code, uint32_t pc, const ui
     }
     return pc + (uint32_t)len;
   }
-  case 4: {  // Slots n (src dst plan)..
-    uint64_t n = code[pc++];
-    for (uint64_t k = 0; k < n; k++) {
-      uint64_t s = code[pc++], d = code[pc++];
-      pc = orb_apply(code, pc, src + s, dst + d, ex);
-    }
-    return pc;
-  }
-  case 5: {  // Union words narms arms..
-    uint64_t words = code[pc++], narms = code[pc++];
-    if (ex) {
-      for (uint64_t i = 0; i < words; i++) dst[i] = 0;
-      dst[0] = src[0];
-    }
-    for (uint64_t a = 0; a < narms; a++) pc = orb_apply(code, pc, src + 1, dst + 1, ex && a == src[0]);
-    return pc;
-  }
   }
   return pc;
+}
+
+// Apply plan bytecode at `pc` to src -> dst (both relative to the value).
+// Returns the pc after the plan. The containers (Slots, Union) are walked
+// with an explicit stack: the recursive form returned wrong images in the
+// split build (nvcc 13.2, sm_86, -dc) whenever more than one lane of a warp
+// ran it, and right ones with -Xptxas -O0 or one lane per warp; the cause in
+// the compiler was not established.
+__device__ static uint32_t orb_apply(const uint64_t *code, uint32_t pc, const uint64_t *src, uint64_t *dst, bool ex) {
+  struct Frame {
+    const uint64_t *src;
+    uint64_t *dst;
+    uint64_t sel;     // Union: the tag of the value
+    uint32_t left;    // children not started
+    uint32_t arm;     // Union: index of the next arm
+    uint8_t kind;     // 4 Slots, 5 Union
+    bool ex;
+  };
+  Frame st[ORBIT_MAX_PLAN_DEPTH];
+  int sp = 0;
+  for (;;) {
+    uint64_t kind = code[pc++];
+    if (kind == 4) {  // Slots n (src dst plan)..
+      if (sp == ORBIT_MAX_PLAN_DEPTH) __trap();
+      st[sp++] = Frame{src, dst, 0, (uint32_t)code[pc++], 0, 4, ex};
+    } else if (kind == 5) {  // Union words narms arms..
+      uint64_t words = code[pc++], narms = code[pc++];
+      if (ex) {
+        for (uint64_t i = 0; i < words; i++) dst[i] = 0;
+        dst[0] = src[0];
+      }
+      if (sp == ORBIT_MAX_PLAN_DEPTH) __trap();
+      st[sp++] = Frame{src, dst, ex ? src[0] : 0, (uint32_t)narms, 0, 5, ex};
+    } else {
+      pc = orb_leaf(code, pc, kind, src, dst, ex);
+    }
+    // The next child to run, closing finished containers.
+    for (;;) {
+      if (sp == 0) return pc;
+      Frame &f = st[sp - 1];
+      if (f.left == 0) {
+        sp--;
+        continue;
+      }
+      f.left--;
+      if (f.kind == 4) {
+        uint64_t s = code[pc++], d = code[pc++];
+        src = f.src + s;
+        dst = f.dst + d;
+        ex = f.ex;
+      } else {
+        src = f.src + 1;
+        dst = f.dst + 1;
+        ex = f.ex && f.arm == f.sel;
+        f.arm++;
+      }
+      break;
+    }
+  }
 }
 
 // Canonical (least) image of `s` into `best`.
