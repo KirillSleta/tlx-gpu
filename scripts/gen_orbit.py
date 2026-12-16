@@ -96,9 +96,18 @@ assert i == len(T), (i, len(T))
 tables = []
 
 
+table_names = {}
+
+
 def table(vals, ty='uint64_t'):
+    # Equal tables (the same byte permutation under many group elements)
+    # are emitted once.
+    key = (ty, tuple(vals))
+    if key in table_names:
+        return table_names[key]
     name = f'ot{len(tables)}'
     tables.append(f'__device__ static const {ty} {name}[{len(vals)}] = {{{", ".join(f"{v}ULL" if ty == "uint64_t" else str(v) for v in vals)}}};')
+    table_names[key] = name
     return name
 
 
@@ -112,6 +121,18 @@ def fresh(p='v'):
 
 def mask(bits):
     return f'0x{(1 << bits) - 1:x}ULL'
+
+
+def moves(pairs):
+    """{shift: source mask} for (source bit, destination bit) pairs."""
+    out = {}
+    for r, to in pairs:
+        out[to - r] = out.get(to - r, 0) | (1 << r)
+    return out
+
+
+def shifted(x, d):
+    return f'({x} << {d})' if d > 0 else f'({x} >> {-d})' if d < 0 else x
 
 
 def emit_plan(p, src, dst, ind):
@@ -145,16 +166,22 @@ def emit_plan(p, src, dst, ind):
                 else:
                     x, b, r_ = fresh('b'), fresh('x'), fresh('r')
                     out.append(f'{ind}uint64_t {b} = {v}, {r_} = 0;')
-                    for bit, to in enumerate(op[3]):
-                        out.append(f'{ind}{r_} |= (({b} >> {bit}) & 1ULL) << {to};')
+                    for d, m in moves(enumerate(op[3])).items():
+                        out.append(f'{ind}{r_} |= {shifted(f"({b} & 0x{m:x}ULL)", d)};')
                     r = r_
                 out.append(f'{ind}{dst}[{dw}] |= (({r}) & {mask(db)}) << {ds};')
     elif k == 'bitset':
         words, m = p[1], p[2]
         for j in range(words):
             out.append(f'{ind}{dst}[{j}] = 0;')
+        # Bits moving by the same distance between the same pair of words
+        # move with one mask and one shift.
+        by_words = {}
         for r, to in enumerate(m):
-            out.append(f'{ind}{dst}[{to // 64}] |= (({src}[{r // 64}] >> {r % 64}) & 1ULL) << {to % 64};')
+            by_words.setdefault((r // 64, to // 64), []).append((r % 64, to % 64))
+        for (sw, dw), pairs in sorted(by_words.items()):
+            for d, mk in moves(pairs).items():
+                out.append(f'{ind}{dst}[{dw}] |= {shifted(f"({src}[{sw}] & 0x{mk:x}ULL)", d)};')
     elif k == 'slots':
         for s_, d_, q in p[1]:
             out += emit_plan(q, f'({src} + {s_})', f'({dst} + {d_})', ind)
