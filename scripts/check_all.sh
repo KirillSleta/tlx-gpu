@@ -42,9 +42,13 @@ res=$work/results.tsv
 
 verdict() {
   local v
-  v=$(grep -oE 'Invariant [A-Za-z0-9_]+ is violated|No error has been found' "$1" | head -1)
+  v=$(grep -oE 'Invariant [A-Za-z0-9_]+ is violated|Deadlock reached|No error has been found' "$1" | head -1)
   [ -z "$v" ] && v=$(grep -oE 'Error: .{0,60}' "$1" | head -1)
-  echo "${v:-none}" | sed 's/ is violated//; s/No error has been found/ok/; s/^Invariant /violated /'
+  echo "${v:-none}" | sed 's/ is violated//; s/No error has been found/ok/; s/^Invariant /violated /; s/Deadlock reached/deadlock/'
+}
+# 1 when the configuration checks deadlock (tlx's `checks` line in meta.txt).
+deadlock_flag() {
+  [ "$(awk '$1 == "checks" {print $2}' "$1/meta.txt" 2>/dev/null)" = deadlock ] && echo 1 || echo 0
 }
 counts() {
   local g d dp
@@ -78,10 +82,12 @@ for name in "$@"; do
   if grep -q '^fp unsupported' "$out/meta.txt" 2>/dev/null; then
     model=
   fi
-  # Invariants only: a configuration with any other check is skipped.
-  if [ "$(awk '$1 == "checks" {print $2}' "$out/meta.txt" 2>/dev/null)" != invariants ]; then
-    model=
-  fi
+  # Invariants and deadlock only: a configuration with any other check is
+  # skipped.
+  case $(awk '$1 == "checks" {print $2}' "$out/meta.txt" 2>/dev/null) in
+    invariants | deadlock) ;;
+    *) model= ;;
+  esac
   if [ -n "$model" ] && python3 "$here/c2cu.py" "$model" "$(dirname "$model")/tlx_abi.h" "$out" >"$out/c2cu.log" 2>&1; then
     [ -f "$out/orbit.bin" ] && [ "$orbit_mode" = gen ] &&
       python3 "$here/gen_orbit.py" "$out/orbit.bin" "$out/orbit_gen.cuh" >"$out/gen_orbit.log" 2>&1
@@ -121,7 +127,7 @@ for name in "$@"; do
   rm -f "$out/gpu.trace"
   "$out/explore-split" "$orbit" --gpu "$gpu" --fp-capacity "$fp_cap" --level-capacity "$level_cap" \
     --host-levels "$host_levels" --cand-capacity "$cand_cap" --dedup "$dedup" --expand-probe "$expand_probe" \
-    --stage-states "$stage_states" "${trace[@]}" >"$out/gpu.out" 2>&1
+    --stage-states "$stage_states" --deadlock "$(deadlock_flag "$out")" "${trace[@]}" >"$out/gpu.out" 2>&1
   grc=$?
   gv=$(verdict "$out/gpu.out")
   gc=$(counts "$out/gpu.out")
@@ -131,7 +137,12 @@ for name in "$@"; do
   if [ -f "$out/gpu.trace" ]; then
     (cd "$spec" && "$TLX" check MC.tla -config "MC_$name.cfg" -compile -gpu-trace "$out/gpu.trace" "$out" \
       >"$out/gpu-trace.out" 2>&1)
-    if [ $? = 12 ] && grep -q 'The behavior up to this point is:' "$out/gpu-trace.out"; then tr=ok; else tr=FAILED; fi
+    trc=$?
+    if { [ $trc = 12 ] || [ $trc = 11 ]; } && grep -q 'The behavior up to this point is:' "$out/gpu-trace.out"; then
+      tr=ok
+    else
+      tr=FAILED
+    fi
   fi
   dm=$(grep -oE 'device memory: [0-9]+ MiB allocated' "$out/gpu.out" | grep -oE '[0-9]+' | head -1)
   mf=$(grep -oE 'least free during the run [0-9]+' "$out/gpu.out" | grep -oE '[0-9]+$')

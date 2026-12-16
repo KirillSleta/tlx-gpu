@@ -136,10 +136,11 @@ struct Ctx {
   unsigned long long next_cap;
   unsigned long long *generated;
   unsigned long long *overflow;  // next buffer overflow (states lost: rerun with a bigger buffer)
-  int *err;                // first error: 1 runtime error, 2 invariant violated, 3 unsupported
+  int *err;                // first error: 1 runtime error, 2 invariant violated, 3 unsupported, 4 deadlock
   uint64_t *err_state;     // the state (and, for invariant, its index in err_info)
   int *err_info;
-  unsigned long long *err_from;  // parent << 16 | action of the violating candidate (phased)
+  unsigned long long *err_from;  // parent << 16 | action of the violating candidate (phased); for a
+                                 // deadlock, the index of the state in the level being expanded
 };
 __constant__ Ctx g;
 // The set's device ref has no default constructor; it is trivially copyable
@@ -286,6 +287,26 @@ __global__ void k_expand_pairs(const uint64_t *cur, unsigned long long n, unsign
     tlx_ctx cx{base + si};
     int r = DEV_ACTION(nullptr, &cx, s, a);
     if (r < 0) set_error(r == TLX_UNSUPPORTED ? 3 : 1, s, (int)a);
+  }
+}
+
+// Deadlock (with --deadlock): a state of the chunk none of whose (action,
+// state) pairs is marked by pass 1 has no successor at all, as tlx and TLC
+// define it (a stuttering or already-seen successor counts as one). Needs
+// marks that are exact: the enabledness functions are checked against the
+// actions by tlx (TLX_PARANOID), and the actions as probes mark what they emit.
+__global__ void k_deadlock(const uint64_t *cur, unsigned long long n, unsigned long long base, const uint8_t *mark) {
+  for (unsigned long long t = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x; t < n;
+       t += (unsigned long long)gridDim.x * blockDim.x) {
+    bool any = false;
+    for (uint32_t a = 0; a < MODEL_N_ACTIONS && !any; a++) any = mark[(unsigned long long)a * n + t] != 0;
+    if (any) continue;
+    if (atomicCAS(g.err, 0, 4) == 0) {
+      for (uint32_t i = 0; i < W; i++) g.err_state[i] = cur[t * W + i];
+      *g.err_info = -1;
+      *g.err_from = base + t;
+    }
+    return;
   }
 }
 
@@ -523,6 +544,7 @@ int main(int argc, char **argv) {
   std::string dedup = "cuco";
   const char *trace_path = nullptr;
   int expand_probe = -1;  // -1: on in the phased modes
+  bool check_deadlock = false;
   unsigned long long stage_states = 1ULL << 20;
   unsigned long long cand_cap = 1ULL << 25;
   for (int a = 2; a + 1 < argc; a += 2) {
@@ -537,6 +559,7 @@ int main(int argc, char **argv) {
     else if (k == "--trace") trace_path = argv[a + 1];
     else if (k == "--expand-probe") expand_probe = atoi(argv[a + 1]);
     else if (k == "--stage-states") stage_states = strtoull(argv[a + 1], nullptr, 10);
+    else if (k == "--deadlock") check_deadlock = atoi(argv[a + 1]) != 0;
   }
   CK(cudaSetDevice(dev));
   cudaDeviceProp prop;
@@ -648,6 +671,10 @@ int main(int argc, char **argv) {
   if (expand_probe < 0) expand_probe = phased ? 1 : 0;
   if (expand_probe && !phased) {
     fprintf(stderr, "--expand-probe needs the phased mode\n");
+    return 2;
+  }
+  if (check_deadlock && !expand_probe) {
+    fprintf(stderr, "--deadlock needs --expand-probe 1 (deadlock is read from its marks)\n");
     return 2;
   }
   if (expand_probe) {
@@ -791,6 +818,13 @@ int main(int argc, char **argv) {
 #endif
           CK(cudaGetLastError());
           CK(cudaDeviceSynchronize());
+          if (check_deadlock) {
+            k_deadlock<<<blocks, threads>>>(src, m, off, probe_mark);
+            CK(cudaGetLastError());
+            CK(cudaDeviceSynchronize());
+            CK(cudaMemcpy(&err, h.err, 4, cudaMemcpyDeviceToHost));
+            if (err) break;
+          }
           double q1 = now_s();
           unsigned long long *end = thrust::copy_if(thrust::device, thrust::counting_iterator<unsigned long long>(0),
                                                     thrust::counting_iterator<unsigned long long>(pairs_n),
@@ -886,15 +920,31 @@ int main(int argc, char **argv) {
     CK(cudaMemcpy(s, h.err_state, W * 8, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(&info, h.err_info, 4, cudaMemcpyDeviceToHost));
     if (err == 2) printf("Invariant %s is violated.\n", model_invariant_names[info]);
+    else if (err == 4) printf("Deadlock reached.\n");
     else printf("Error %d (%s %d).\n", err, err == 3 ? "unsupported in" : "runtime error in", info);
     printf("state:");
     for (uint32_t i = 0; i < W; i++) printf(" %016llx", (unsigned long long)s[i]);
     printf("\n");
-    if (trace_path && err == 2) {
+    if (trace_path && (err == 2 || err == 4)) {
       // The violating state is a candidate of the level being built: its
-      // parent is in the last kept level. Walk the parents back to depth 1.
+      // parent is in the last kept level. A deadlocked state is a state of
+      // the last kept level itself (at index err_from): its own from record
+      // is there, and its parent one level up. Walk the parents back to
+      // depth 1.
       unsigned long long from;
       CK(cudaMemcpy(&from, h.err_from, 8, cudaMemcpyDeviceToHost));
+      size_t top = state_log.size();
+      const uint64_t *last = s;
+      if (err == 4) {
+        unsigned long long idx = from;
+        if (top == 0 || idx >= from_log[top - 1].size()) {
+          fprintf(stderr, "trace: deadlocked state %llu outside the last level\n", idx);
+          return 5;
+        }
+        top--;
+        last = &state_log[top][idx * W];
+        from = from_log[top][idx];
+      }
       struct Step {
         const uint64_t *words;
         unsigned action;  // 0xffff: initial state
@@ -903,9 +953,9 @@ int main(int argc, char **argv) {
       // record (for the violating state, err_from).
       std::vector<Step> chain;
       // An initial state (from == ~0) has no parent: the trace is the state.
-      chain.push_back({s, from == ~0ULL ? 0xffffu : (unsigned)(from & 0xffff)});
+      chain.push_back({last, from == ~0ULL ? 0xffffu : (unsigned)(from & 0xffff)});
       unsigned long long parent = from >> 16;
-      for (size_t d = from == ~0ULL ? 0 : state_log.size(); d > 0; d--) {
+      for (size_t d = from == ~0ULL ? 0 : top; d > 0; d--) {
         const auto &lvl = state_log[d - 1];
         const auto &fr = from_log[d - 1];
         if (parent >= fr.size()) {
@@ -924,7 +974,10 @@ int main(int argc, char **argv) {
         perror(trace_path);
         return 5;
       }
-      fprintf(tf, "# tlx-gpu trace v1: words %u, invariant %s\n", W, model_invariant_names[info]);
+      if (err == 2)
+        fprintf(tf, "# tlx-gpu trace v1: words %u, invariant %s\n", W, model_invariant_names[info]);
+      else
+        fprintf(tf, "# tlx-gpu trace v1: words %u, deadlock\n", W);
       for (size_t k = chain.size(); k > 0; k--) {
         const Step &st = chain[k - 1];
         if (st.action == 0xffff)
@@ -958,5 +1011,6 @@ int main(int argc, char **argv) {
            probe_pairs_total, how, probe_s[0], probe_s[1], probe_enabled_total,
            100.0 * probe_enabled_total / (probe_pairs_total ? probe_pairs_total : 1), probe_s[2]);
   }
-  return err ? 12 : 0;
+  // tlx's exit codes: 11 deadlock, 12 invariant violated (and other errors).
+  return err == 4 ? 11 : err ? 12 : 0;
 }
