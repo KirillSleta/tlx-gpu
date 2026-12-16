@@ -369,8 +369,13 @@ __global__ void k_iceberg_res(const Result *r, unsigned long long n, uint8_t *re
 #endif
 
 // Phased mode: new candidates are checked against every invariant and
-// appended to the next level (as gpu_emit does inline).
-__global__ void k_new(const uint64_t *cand, const uint8_t *res, unsigned long long n, unsigned long long *full) {
+// appended to the next level (as gpu_emit does inline). A state takes slot
+// `slot` of the level (g.next_n) and is written to out + (slot - base) * W:
+// out = g.next, base = 0 when the level is on the device; with the level in
+// host memory, out is a device buffer that the host copies to the level at
+// base after the kernel, so that no state crosses the bus one word at a time.
+__global__ void k_new(const uint64_t *cand, const uint8_t *res, unsigned long long n, unsigned long long *full,
+                      uint64_t *out, unsigned long long base, const unsigned long long *cand_from) {
   for (unsigned long long t = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x; t < n;
        t += (unsigned long long)gridDim.x * blockDim.x) {
     if (res[t] == DEDUP_FULL) {
@@ -387,7 +392,7 @@ __global__ void k_new(const uint64_t *cand, const uint8_t *res, unsigned long lo
         if (atomicCAS(g.err, 0, r == 0 ? 2 : 1) == 0) {
           for (uint32_t k = 0; k < W; k++) g.err_state[k] = s[k];
           *g.err_info = (int)i;
-          *g.err_from = g.cand_from[t];
+          *g.err_from = cand_from[t];
         }
         ok = false;
       }
@@ -398,9 +403,9 @@ __global__ void k_new(const uint64_t *cand, const uint8_t *res, unsigned long lo
       atomicAdd(g.overflow, 1ULL);
       continue;
     }
-    uint64_t *d = g.next + slot * W;
+    uint64_t *d = out + (slot - base) * W;
     for (uint32_t i = 0; i < W; i++) d[i] = s[i];
-    g.next_from[slot] = g.cand_from[t];
+    g.next_from[slot] = cand_from[t];
   }
 }
 
@@ -720,9 +725,25 @@ int main(int argc, char **argv) {
     CK(cudaGetLastError());
     CK(cudaDeviceSynchronize());
     double p3 = now_s();
-    k_new<<<blocks, threads>>>(h.cand, dres, c, full_d);
-    CK(cudaGetLastError());
-    CK(cudaDeviceSynchronize());
+    if (!stage) {
+      k_new<<<blocks, threads>>>(h.cand, dres, c, full_d, h.next, 0, h.cand_from);
+      CK(cudaGetLastError());
+      CK(cudaDeviceSynchronize());
+    } else {
+      // Level in host memory: the new states of at most stage_cap candidates
+      // at a time go to `stage` (free once the chunk is expanded), then one
+      // copy appends them to the level.
+      for (unsigned long long i = 0; i < c; i += stage_cap) {
+        unsigned long long k = c - i < stage_cap ? c - i : stage_cap, base, end;
+        CK(cudaMemcpy(&base, h.next_n, 8, cudaMemcpyDeviceToHost));
+        k_new<<<blocks, threads>>>(h.cand + i * W, dres + i, k, full_d, stage, base, h.cand_from + i);
+        CK(cudaGetLastError());
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(&end, h.next_n, 8, cudaMemcpyDeviceToHost));
+        if (end > next_cap) end = next_cap;  // the rest overflowed: counted in h.overflow
+        if (end > base) CK(cudaMemcpy(h.next + base * W, stage, (end - base) * W * 8, cudaMemcpyDefault));
+      }
+    }
     double p4 = now_s();
     phase_s[1] += p2 - p1;
     phase_s[2] += p3 - p2;
