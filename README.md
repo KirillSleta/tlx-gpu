@@ -2,6 +2,8 @@
 
 Explicit-state model checking of TLA+ specs on an NVIDIA GPU. The spec stays in TLA+: [tlx](https://github.com/tlaplus-x/tlx) parses it, infers a fixed-width state layout and generates C for its actions and invariants; this repository turns that C into CUDA and runs a breadth-first search on the device. Results follow tlx's TLC-compatible mode (`-tlc`): the same verdict, distinct and generated state counts and search depth.
 
+On a 108M-state configuration of a scheduler spec: 58 s on an RTX 3060 against 194 s for tlx on 16 CPU threads; same counts ([Measurements](#measurements)).
+
 This is experimental research code. It needs a tlx build from the `gpu` branch of [KirillSleta/tlx](https://github.com/KirillSleta/tlx), which adds the export hooks this explorer reads.
 
 ## What it does
