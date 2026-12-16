@@ -122,6 +122,7 @@ for name in "$@"; do
   "$out/explore-split" "$orbit" --gpu "$gpu" --fp-capacity "$fp_cap" --level-capacity "$level_cap" \
     --host-levels "$host_levels" --cand-capacity "$cand_cap" --dedup "$dedup" --expand-probe "$expand_probe" \
     --stage-states "$stage_states" "${trace[@]}" >"$out/gpu.out" 2>&1
+  grc=$?
   gv=$(verdict "$out/gpu.out")
   gc=$(counts "$out/gpu.out")
   gs=$(grep -oE 'GPU wall [0-9.]+' "$out/gpu.out" | awk '{print $3}')
@@ -134,8 +135,13 @@ for name in "$@"; do
   fi
   dm=$(grep -oE 'device memory: [0-9]+ MiB allocated' "$out/gpu.out" | grep -oE '[0-9]+' | head -1)
   mf=$(grep -oE 'least free during the run [0-9]+' "$out/gpu.out" | grep -oE '[0-9]+$')
-  # A run that stopped on device memory is a failure of the run, not a result.
-  grep -q 'out of device memory' "$out/gpu.out" && m=OOM
+  # A run that stopped without a verdict (device memory, another CUDA or
+  # usage error, a runtime error in the model's code: exit 12 with
+  # "Error N (...)") is a failure of the run, not a result.
+  if [ "$grc" != 0 ] && [ "$gv" = none ]; then
+    m=ERROR
+    grep -qE 'out of device memory|cudaErrorMemoryAllocation' "$out/gpu.out" && m=OOM
+  fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$tv" "$tc" "$ts" "$gv" "$gc" "${gs:--}" "${bs:--}" "$m" "$tr" "${dm:--}" "${mf:--}" >>"$res"
   echo "$name gpu ${gs:-?}s $m" >&2
 done
