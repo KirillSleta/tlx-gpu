@@ -51,11 +51,14 @@ if [ $full = 1 ]; then
   (cd "$dir" && TLX_GPU_EXPORT="$out" TLX_GPU_ENABLED_FNS=1 TLX_CACHE="$cache" TLX_NATIVE_SYNC=1 \
     "$TLX" "${tlxargs[@]}" >"$out/tlx.out" 2>&1)
 else
+  # exec: the background job is tlx itself, so $! is tlx's pid (with a
+  # subshell around it, kill stopped the subshell and tlx ran the whole search).
   (cd "$dir" && TLX_GPU_EXPORT="$out" TLX_GPU_ENABLED_FNS=1 TLX_CACHE="$cache" TLX_NATIVE_SYNC=1 \
-    "$TLX" "${tlxargs[@]}" -progress >"$out/tlx.out" 2>&1 &
-   pid=$!
-   until grep -q 'Progress\|states generated\|Error' "$out/tlx.out" 2>/dev/null || ! kill -0 $pid 2>/dev/null; do sleep 1; done
-   kill $pid 2>/dev/null; wait $pid 2>/dev/null)
+    exec "$TLX" "${tlxargs[@]}" -progress >"$out/tlx.out" 2>&1) &
+  pid=$!
+  until grep -q 'Progress\|states generated\|Error' "$out/tlx.out" 2>/dev/null || ! kill -0 $pid 2>/dev/null; do sleep 1; done
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
 fi
 # The cache holds one model library per layout tlx tried (a layout miss
 # widens it) and the SYMMETRY canonicalizer library: the model is the one

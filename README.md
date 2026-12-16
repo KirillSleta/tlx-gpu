@@ -2,7 +2,7 @@
 
 Explicit-state model checking of TLA+ specs on an NVIDIA GPU. The spec stays in TLA+: [tlx](https://github.com/tlaplus-x/tlx) parses it, infers a fixed-width state layout and generates C for its actions and invariants; this repository turns that C into CUDA and runs a breadth-first search on the device. Results follow tlx's TLC-compatible mode (`-tlc`): the same verdict, distinct and generated state counts and search depth.
 
-On a 108M-state configuration of a scheduler spec: 58 s on an RTX 3060 against 194 s for tlx on 16 CPU threads; same counts ([Measurements](#measurements)).
+On `MCKVSSafetyLarge` of KeyValueStore from [tlaplus/Examples](https://github.com/tlaplus/Examples) (594,616,815 distinct states with SYMMETRY): 4.1 s on an RTX 5090 against 368 s for tlx on 16 CPU threads, the same counts ([Measurements](#measurements)).
 
 This is experimental research code. It needs a tlx build from the `gpu` branch of [KirillSleta/tlx](https://github.com/KirillSleta/tlx), which adds the export hooks this explorer reads.
 
@@ -78,9 +78,31 @@ scripts/tlx-gpu examples/Slots.tla examples/SlotsBug.cfg
 
 ## Measurements
 
-All numbers below come from configuration `Nodes3L` of an internal scheduler spec (not public), on the hardware named in each table. They are single runs or pairs of runs under ordinary load, not controlled benchmarks; a ratio inside one table (same machine, same card, runs interleaved) is more reliable than a number compared across tables.
+### Public specs
 
-### Current spec: 108,707,416 distinct states
+Host: AMD Ryzen 7 5700X (16 threads), 62 GB; RTX 5090 32 GB, PCIe x16, nothing else on the card. tlx from the `gpu` branch (`52e7c07`), this repository at `4f2b2a9` from a fresh clone. The specs and configurations are those of [tlaplus/Examples](https://github.com/tlaplus/Examples) (`specifications/KeyValueStore`, `specifications/transaction_commit`), except [`examples/paxos-commit/PaxosCommit_a4.cfg`](examples/paxos-commit/PaxosCommit_a4.cfg), which sets 2 resource managers and 4 acceptors (Majority: the 3-element subsets) in the same spec (copy it next to `PaxosCommit.tla`). Deadlock is checked (the configurations do not turn it off).
+
+| configuration | distinct / generated / depth | tlx, 16 workers | tlx-gpu, RTX 5090 | with `--trace` |
+|---|---|---|---|---|
+| KeyValueStore `MCKVSSafetyLarge` (SYMMETRY) | 594,616,815 / 13,385,471,536 / 30 | 368 s | 4.1 s | 11.2–11.3 s |
+| KeyValueStore `MCKVSSafetyMedium` (SYMMETRY) | 17,220,672 / 365,609,473 / 22 | 6.7 s | 0.1 s | 0.3 s |
+| PaxosCommit, 2 resource managers, 4 acceptors | 21,180,165 / 299,056,063 / 34 | 7.1 s | 0.7 s | 2.7 s |
+
+Counts are identical between tlx and tlx-gpu in every row. tlx is one run each; tlx-gpu without `--trace` is 3 or 4 runs that gave the same time to 0.1 s. `scripts/tlx-gpu` passes `--trace`, which copies every level to host memory to walk a counterexample back, and costs the difference in the last column; the explorer itself does not need it. `MCKVSSafetyLarge` used 22.7 GB of the card (the fingerprint set alone, 2^31 slots, is 16 GB). With a clone of tlaplus/Examples next to this repository:
+
+```sh
+scripts/tlx-gpu Examples/specifications/KeyValueStore/MCKVS.tla \
+  Examples/specifications/KeyValueStore/MCKVSSafetyLarge.cfg -- \
+  --fp-capacity 2147483648 --level-capacity 134217728 --cand-capacity 33554432
+```
+
+PaxosCommit with 3 resource managers and 3 acceptors (1.36 billion distinct states, 26-word states) does not fit this host: its widest level needs about 33 GB per level buffer, two of them, and the fingerprint set does not leave room for them on the card.
+
+### Internal scheduler spec
+
+The numbers below come from configuration `Nodes3L` of an internal scheduler spec (not public), on the hardware named in each table. They are single runs or pairs of runs under ordinary load, not controlled benchmarks; a ratio inside one table (same machine, same card, runs interleaved) is more reliable than a number compared across tables.
+
+#### Current spec: 108,707,416 distinct states
 
 Configuration `Nodes3L` today: 50 actions, 19-word states, SYMMETRY of 35 permutations; 1,315,787,042 generated and 108,707,416 distinct states, depth 41, the same in every run below. Host: AMD Ryzen 7 5700X (16 threads), 125 GB; GPU0 is an RTX 3060 12 GB (GA106) on a PCIe 4.0 x4 link, with idle processes holding 4.6–5.1 GB of it; levels in host memory (`--host-levels 1`).
 
@@ -104,11 +126,11 @@ What the steps changed, by Nsight Compute on the fingerprint kernel at one level
 
 The generated canonicalizer for 35 permutations is about 24,000 SASS instructions; with the warps of an SM in different permutations it does not stay in the instruction cache. A block barrier after each permutation keeps the warps of a block in the same permutation's code, which took the phase from 28.2 s to 7.2 s.
 
-### Device memory
+#### Device memory
 
 The run above allocates 4,292 MiB on the card: the fingerprint set (2^28 slots × 8 B = 2,048 MiB; it must stay less than half full), the candidate buffer (`--cand-capacity` 2^23 × 152 B = 1,216 MiB), the pair marks and indices of two-pass expansion (`--stage-states` 2^20 × 50 actions × 9 B ≈ 450 MiB), the chunk buffer (2^20 × 152 B) and parents and results (about 450 MiB). The CUDA context adds a few hundred MiB. The two level buffers (2 × 4,864 MiB) are in host memory. Lower `--cand-capacity` and `--stage-states` to fit a smaller free amount; the fingerprint set cannot shrink below twice the distinct states.
 
-### Earlier spec: 220,302,913 distinct states
+#### Earlier spec: 220,302,913 distinct states
 
 The same configuration before a change of the spec (47 actions, 18-word states): 220,302,913 distinct and 2,332,257,026 generated states, depth 42.
 
@@ -136,7 +158,7 @@ The RTX 3060 run used 6.2 GB of device memory (4 GB of it the fingerprint set).
 | `scripts/fetch-deps.sh` | cuCollections and the iceberg table at tested commits |
 | `bench/bench_fpset.cu` | fingerprint-set benchmark: cuco against iceberg |
 | `experiments/` | build-time measurements (nvcc phases, device LTO link) |
-| `examples/` | a small spec with SYMMETRY and a configuration with a violation |
+| `examples/` | a small spec with SYMMETRY and a configuration with a violation; a larger configuration of PaxosCommit from tlaplus/Examples |
 
 ## License
 
