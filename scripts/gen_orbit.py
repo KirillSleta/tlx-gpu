@@ -3,7 +3,8 @@
 
 usage: gen_orbit.py orbit.bin out.cuh
 
-The generated `orb_canon_gen(s, best)` is the same computation as
+The generated `orb_canon_gen(s, best)` (and `orb_canon_gen_sync`, the same
+with a block barrier after each permutation) is the same computation as
 `orb_canonicalize` in orbit_dev.cuh (itself bit-exact with tlx's
 SmallOrbitTable::canonicalize): permutations in table order, word groups
 first with pruning, then plan groups compared word by word; only the
@@ -249,4 +250,14 @@ with open(sys.argv[2], 'w') as f:
     f.write('\n'.join(tables) + '\n')
     f.write('__device__ static void orb_canon_gen(const uint64_t *s, uint64_t *best) {\n')
     f.write('\n'.join(body) + '\n}\n')
+    # The same canonicalizer with a block barrier after each permutation: the
+    # warps of a block then run one permutation's code at a time, which keeps
+    # it in the instruction cache (the code of all permutations does not fit).
+    # Every thread of the block must call it (the explorer's k_fp_sync does).
+    sync = []
+    for line in body:
+        line = line.replace('goto lt', 'goto slt').replace('    lt', '    slt')
+        sync.append(line + '\n  __syncthreads();' if line == '  } while (0);' else line)
+    f.write('__device__ static void orb_canon_gen_sync(const uint64_t *s, uint64_t *best) {\n')
+    f.write('\n'.join(sync) + '\n}\n')
 print(f'perms={P} words={W} word_groups={G} plan_groups={PG} tables={len(tables)} lines={len(body)}')

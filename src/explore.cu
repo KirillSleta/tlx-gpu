@@ -309,6 +309,28 @@ __global__ void k_fp(const uint64_t *cand, unsigned long long n, unsigned long l
   }
 }
 
+#ifdef ORBIT_GEN_HEADER
+// k_fp with the generated canonicalizer that has a block barrier after each
+// permutation (see gen_orbit.py), for a spec with SYMMETRY. A kernel of its
+// own: with both canonicalizers in k_fp it needs 190 registers and a stack
+// instead of 160 and none (one 19-word spec, sm_86). Every thread of the
+// block runs the same number of rounds: a thread past the end canonicalizes
+// candidate 0 and discards it.
+__global__ void k_fp_sync(const uint64_t *cand, unsigned long long n, unsigned long long *fps, int width) {
+  unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+  for (unsigned long long b = blockIdx.x * (unsigned long long)blockDim.x; b < n; b += stride) {
+    unsigned long long t = b + threadIdx.x;
+    bool live = t < n;
+    uint64_t s[W], best[W];
+    for (uint32_t i = 0; i < W; i++) s[i] = cand[(live ? t : 0) * W + i];
+    orb_canon_gen_sync(s, best);
+    if (!live) continue;
+    uint64_t fp = tlx_fp_words(best, W);
+    if (width < 64) fp &= (1ULL << width) - 1;
+    fps[t] = fp ? fp : 1;
+  }
+}
+#endif
 
 __global__ void k_dedup_cuco(const unsigned long long *fps, unsigned long long n, uint8_t *res) {
   FpRef set = *g_set;
@@ -650,7 +672,12 @@ int main(int argc, char **argv) {
   // h.cand (the next level is h.next, set by the caller).
   auto process_candidates = [&](unsigned long long c) {
     double p1 = now_s();
-    k_fp<<<blocks, threads>>>(h.cand, c, fps, dedup == "iceberg" ? 63 : 64);
+#ifdef ORBIT_GEN_HEADER
+    if (h.use_orbit)
+      k_fp_sync<<<blocks, threads>>>(h.cand, c, fps, dedup == "iceberg" ? 63 : 64);
+    else
+#endif
+      k_fp<<<blocks, threads>>>(h.cand, c, fps, dedup == "iceberg" ? 63 : 64);
     CK(cudaGetLastError());
     CK(cudaDeviceSynchronize());
     double p2 = now_s();
